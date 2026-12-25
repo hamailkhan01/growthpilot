@@ -7,7 +7,20 @@ const IMPERATIVE = /^(use|grind|measure|store|choose|look for|alternate|set|put|
 const singular = (t: string) => (t.length > 3 ? t.replace(/ies$/, "y").replace(/(?<!s)s$/, "") : t);
 const key = (t: string) => t.split(" ").map(singular).join(" ");
 
-const AUDIENCE_WORDS = new Set(["small", "breed", "breeds", "kids", "men", "women", "beginners", "teams", "everyone"]);
+const AUDIENCE_WORDS = new Set(["small", "breed", "breeds", "kids", "men", "women", "mens", "womens", "unisex", "beginners", "teams", "everyone"]);
+
+/** Big stores fill tags with internal codes ("allbirds::hue => blue", "01/27 RESTOCK", "FINAL SALE"); those are never search terms. */
+export const isMachineTag = (t: string) => /[:=>@#/|_]|\d/.test(t) || t.length > 30 || t.split(/\s+/).length > 3 || (t === t.toUpperCase() && /[A-Z]/.test(t));
+
+/** "Men's Wool Cruiser Slip On - Shadow Blue (Natural White Sole)" -> "wool cruiser slip-on". */
+const cleanTitle = (t: string) =>
+  t
+    .replace(/\(.*?\)/g, " ")
+    .replace(/\s[–—-]\s.*$/, "")
+    .replace(/\b(men|women|kid|girl|boy|unisex)['’]?s?\b/gi, " ")
+    .replace(/\bslip[ -]on\b/gi, "slip-on")
+    .replace(/\s+/g, " ")
+    .trim();
 
 const AUDIENCES: [RegExp, string][] = [
   [/\bsmall (dogs?|breeds?)\b|chihuahua|dachshund/i, "small dogs"],
@@ -38,7 +51,8 @@ function phrases(text: string, max = 3): string[] {
  * where, at what prices, plus advice sentences from its own pages that replies can draw on.
  */
 export function profileStore(s: StoreSnapshot): StoreProfile {
-  const catalogWords = new Set(s.products.flatMap((p) => words(`${p.type} ${p.tags.join(" ")}`)));
+  const cleanTags = (p: { tags: string[] }) => p.tags.filter((t) => !isMachineTag(t));
+  const catalogWords = new Set(s.products.flatMap((p) => words(`${p.type} ${cleanTags(p).join(" ")}`)));
   // Brand words ("Lumen", "Kettle") never make search terms, unless the catalog itself uses them ("desk").
   const brand = new Set(words(s.name).filter((w) => !catalogWords.has(w)));
   const score = new Map<string, { term: string; score: number; from: "type" | "tag" | "title" | "home" }>();
@@ -57,13 +71,18 @@ export function profileStore(s: StoreSnapshot): StoreProfile {
 
   for (const p of s.products) {
     if (p.type) bump(p.type, 3, "type");
-    for (const tag of p.tags) bump(tag, 1.5, "tag");
+    for (const tag of cleanTags(p)) bump(tag, 1.5, "tag");
   }
   const titleGrams = new Map<string, number>();
-  for (const p of s.products) for (const g of new Set(phrases(p.title.replace(/\(.*?\)|\s[–—-]\s.*$/g, ""), 3).filter((g) => g.includes(" ")))) titleGrams.set(g, (titleGrams.get(g) ?? 0) + 1);
-  for (const [g, n] of titleGrams) if (n >= 2) bump(g, n, "title");
+  for (const p of s.products) for (const g of new Set(phrases(cleanTitle(p.title), 3).filter((g) => g.includes(" ")))) titleGrams.set(g, (titleGrams.get(g) ?? 0) + 1);
+  // Prefer whole product phrases: drop "merino blend" when "merino blend sweatshirt" is almost as common.
+  for (const [g, n] of titleGrams) {
+    if (n < 2) continue;
+    const longer = [...titleGrams].some(([h, m]) => h !== g && ` ${h} `.includes(` ${g} `) && m >= n * 0.75);
+    if (!longer) bump(g, n, "title");
+  }
   const home = s.pages.find((p) => p.kind === "home");
-  const productWords = new Set(s.products.flatMap((p) => words(`${p.type} ${p.title} ${p.tags.join(" ")}`).map(singular)));
+  const productWords = new Set(s.products.flatMap((p) => words(`${p.type} ${cleanTitle(p.title)} ${cleanTags(p).join(" ")}`).map(singular)));
   if (home) {
     for (const segment of [home.title, home.metaDescription, ...home.h1, ...home.h2].join(" | ").split(/[|&,.;:!?()]|\s[–—-]\s/)) {
       // Only whole noun phrases that end in a catalog word: "ergonomic accessories", not "electric standing".
@@ -83,17 +102,22 @@ export function profileStore(s: StoreSnapshot): StoreProfile {
 
   // Anchor: the noun most of the catalog shares ("coffee", "dog"), used to complete attribute terms like "single origin".
   const counts = new Map<string, number>();
-  for (const p of s.products) for (const w of new Set(words(`${p.type} ${p.title}`).filter((w) => !STOP.has(w) && w.length > 2 && !brand.has(w)))) counts.set(w, (counts.get(w) ?? 0) + 1);
+  for (const p of s.products) for (const w of new Set(words(`${p.type} ${cleanTitle(p.title)}`).filter((w) => !STOP.has(w) && w.length > 2 && !brand.has(w)))) counts.set(w, (counts.get(w) ?? 0) + 1);
   const anchorEntry = [...counts.entries()].filter(([w]) => !/(ing|ed|al|ic|ful|ous|ive|less|able)$/.test(w)).sort((a, b) => b[1] - a[1])[0];
   const anchor = anchorEntry && anchorEntry[1] >= Math.max(3, s.products.length * 0.35) ? anchorEntry[0] : null;
 
+  // When the anchor is a whole category on its own ("Shoes"), appending it would produce "merino sweatshirt shoes".
+  const anchorIsCategory = anchor !== null && s.products.some((p) => p.type && singular(p.type.toLowerCase()) === singular(anchor));
   const ranked = [...score.values()].sort((a, b) => b.score - a.score);
+  const coreKey = (t: string) => key(t).split(" ").filter((w) => !anchor || w !== singular(anchor)).join(" ");
   const terms: string[] = [];
   for (const { term: t, from } of ranked) {
-    const hasAnchor = !anchor || stems(t).includes(singular(anchor));
+    const hasAnchor = !anchor || anchorIsCategory || stems(t).includes(singular(anchor));
     // Categories read naturally with the anchor first ("coffee subscription"), attributes with it last ("single origin coffee").
-    const full = hasAnchor ? t : from === "type" ? `${anchor} ${t}` : `${t} ${anchor}`;
-    if (terms.some((x) => key(x) === key(full) || key(x).includes(key(full)) || key(full).includes(key(x)))) continue;
+    const full = hasAnchor || from === "title" || from === "home" ? t : from === "type" ? `${anchor} ${t}` : `${t} ${anchor}`;
+    // Skip duplicates and near-duplicates, comparing the words that remain once the shared anchor is removed.
+    const c = coreKey(full);
+    if (terms.some((x) => key(x) === key(full) || (c && coreKey(x) && (coreKey(x).includes(c) || c.includes(coreKey(x)))))) continue;
     terms.push(full);
     if (terms.length === 6) break;
   }
@@ -115,7 +139,9 @@ export function profileStore(s: StoreSnapshot): StoreProfile {
   }
 
   const allText = [...s.pages.map((p) => p.text), ...s.products.map((p) => `${p.title}. ${p.description}`)].join(" ");
-  const audience = AUDIENCES.filter(([re]) => re.test(allText)).map(([, a]) => a).slice(0, 4);
+  // Audience comes from what the store says about its products, not from menus and footers ("Corporate orders", "New to us?").
+  const aboutProducts = [home?.title, home?.metaDescription, ...(home?.h1 ?? []), ...s.products.map((p) => `${p.title}. ${p.type}. ${cleanTags(p).join(". ")}. ${p.description}`)].join(" ");
+  const audience = AUDIENCES.filter(([re]) => re.test(aboutProducts)).map(([, a]) => a).slice(0, 4);
   const loc = (home?.text ?? allText).match(/\bin ([A-Z][a-z]+(?: [A-Z][a-z]+)?), ([A-Z][a-z]+(?: [A-Z][a-z]+)?)/);
   const prices = s.products.map((p) => p.price).filter((n): n is number => n !== null);
   const lines = [...s.pages.flatMap((p) => p.text.split("\n")), ...s.products.map((p) => p.description)];
@@ -142,4 +168,4 @@ export function profileStore(s: StoreSnapshot): StoreProfile {
     comparison,
     bulkPricing: /\bvolume pricing\b|\bbulk (orders?|pricing)\b|\bwholesale\b|\bteams? of \d+/i.test(allText),
   };
-}
+} 
