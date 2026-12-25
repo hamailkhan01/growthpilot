@@ -2,7 +2,7 @@
 
 Many small stores aren't bad stores. People just can't find them. GrowthPilot is a team of AI agents that reads a store and explains why it gets no traffic. It finds people online who are asking for what the store sells, and businesses that could stock it. Then it drafts the replies and emails. **The owner approves every word. Nothing is posted or sent automatically.**
 
-**Live demo:** _add your Vercel link here_ (the audit works on any real store; three fictional sample stores show the full outreach flow)
+**Live demo:** https://growthpilot-s89b.vercel.app (the audit works on any real store; three fictional sample stores show the full outreach flow) 
 
 ![The agent's overview for a sample coffee roaster](docs/screenshots/overview.png)
 
